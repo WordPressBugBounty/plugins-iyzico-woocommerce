@@ -2,86 +2,485 @@
 
 namespace Iyzico\IyzipayWoocommerce\Common\Helpers;
 
+defined('ABSPATH') || exit;
+
 use Iyzico\IyzipayWoocommerce\Checkout\CheckoutSettings;
 
 class GoogleProductsXml
 {
-    private $xmlContent;
+    public const CRON_HOOK = 'iyzico_generate_google_products_xml';
+    public const ACTIVATION_HOOK = 'iyzico_generate_google_products_xml_activation';
+    private const SETTING_KEY = 'google_products_feed';
+    private const BATCH_SIZE = 100;
+
+    // Work per request is bounded; the rest of the catalog continues in a follow-up cron event.
+    private const MAX_BATCHES_PER_RUN = 20;
+    private const RUN_TIME_LIMIT = 15;
+    private const CONTINUE_DELAY = 60;
+    private const STATE_OPTION = 'iyzico_google_products_feed_state';
+    private const STATE_MAX_AGE = 172800; // 2 days: a partial file older than this is rebuilt from scratch.
+    private const LOCK_NAME = 'iyzico_lock_google_products_feed';
+    private const LOCK_TTL = 300;
+
+    // Feed registration through the merchant's own iyzico API account (off unless the flag is on).
+    private const FEED_SETTINGS_PATH = '/v1/shoplist/feed-settings/merchant/integration';
+    private const FEED_INTERVAL_MS = 86400000; // iyzico fetches the feed daily, the same as our cron
+    private const REGISTERED_OPTION = 'iyzico_google_products_registered';
+
+    private static $budgetStartedAt = null;
+
     private $siteUrl;
-    private $products;
-    private $remotePostUrl;
     private $logger;
+    private $lockToken = '';
     protected $checkoutSettings;
 
     public function __construct()
     {
-        // PHP 8.1+ compatibility: ensure get_site_url() returns string
-        $site_url = get_site_url();
-        $this->siteUrl = $site_url !== null && $site_url !== false ? (string) $site_url : '';
-        $this->remotePostUrl = 'https://xml.iyzitest.com/save';
-        $this->logger = new \Iyzico\IyzipayWoocommerce\Common\Helpers\Logger();
+        $this->siteUrl = get_site_url();
+        $this->logger = new Logger();
         $this->checkoutSettings = new CheckoutSettings();
-        
-        // API ortamını kontrol et
-        $this->checkApiEnvironment();
     }
 
     /**
-     * Check API environment and disable remote sending for sandbox
+     * Flag for registering the feed URL with iyzico automatically. Off by default: the merchant
+     * then enters the feed URL in the iyzico merchant panel themselves and the plugin sends nothing.
+     * Turn on with define('IYZICO_FEED_AUTO_REGISTER', true) or the iyzico_feed_auto_register filter.
      */
-    private function checkApiEnvironment()
+    public static function isAutoRegisterEnabled(): bool
     {
-        $api_type = $this->checkoutSettings->findByKey('api_type');
-        
-        if ($api_type === 'https://sandbox-api.iyzipay.com') {
-            $this->remotePostUrl = '';
+        $enabled = defined('IYZICO_FEED_AUTO_REGISTER') && true === IYZICO_FEED_AUTO_REGISTER;
+
+        return (bool) apply_filters('iyzico_feed_auto_register', $enabled);
+    }
+
+    /**
+     * The feed is opt-in: disabled unless the merchant enabled it in the iyzico settings.
+     */
+    public static function isEnabled(): bool
+    {
+        $settings = get_option('woocommerce_iyzico_settings', []);
+
+        return is_array($settings) && ($settings[self::SETTING_KEY] ?? 'no') === 'yes';
+    }
+
+    /**
+     * Schedules or removes the feed cron according to the opt-in setting.
+     * Turning the feature off also deletes the published feed file and its state.
+     */
+    public static function syncSchedule(): void
+    {
+        if (!self::isEnabled()) {
+            wp_clear_scheduled_hook(self::CRON_HOOK);
+            wp_clear_scheduled_hook(self::ACTIVATION_HOOK);
+            self::removeFeed();
+
+            return;
+        }
+
+        if (!wp_next_scheduled(self::CRON_HOOK)) {
+            wp_schedule_event(time(), 'daily', self::CRON_HOOK);
+        }
+
+        if (!file_exists(self::feedPath()) && !wp_next_scheduled(self::ACTIVATION_HOOK)) {
+            wp_schedule_single_event(time() + 5, self::ACTIVATION_HOOK);
         }
     }
 
     /**
-     * Generate Google Products XML from WooCommerce products
+     * Cron callback.
+     */
+    public static function runScheduled(): void
+    {
+        if (!self::isEnabled()) {
+            self::syncSchedule();
+
+            return;
+        }
+
+        try {
+            (new self())->generateXml();
+        } catch (\Throwable $e) {
+            (new Logger())->error('Iyzico Google XML: generation failed - '.$e->getMessage());
+        }
+    }
+
+    private static function feedDir(): string
+    {
+        $uploadDir = wp_upload_dir();
+
+        return trailingslashit($uploadDir['basedir']).'iyzico-google-products/';
+    }
+
+    private static function feedPath(): string
+    {
+        return self::feedDir().'google-products.xml';
+    }
+
+    private static function removeFeed(): void
+    {
+        foreach (['google-products.xml', 'google-products.xml.tmp'] as $file) {
+            if (file_exists(self::feedDir().$file)) {
+                wp_delete_file(self::feedDir().$file);
+            }
+        }
+
+        delete_option('iyzico_google_products_xml_url');
+        delete_option('iyzico_google_products_xml_last_update');
+        delete_option('iyzico_google_products_last_sent');
+        delete_option('iyzico_google_products_next_send_time');
+        delete_option('iyzico_google_products_retry_data');
+        delete_option(self::REGISTERED_OPTION);
+        delete_option(self::STATE_OPTION);
+    }
+
+    /**
+     * Generate the Google Products XML feed.
      *
-     * @return string XML content
+     * Products are read in keyset pages (ID > last seen) and streamed to a temporary file.
+     * Each request writes a bounded number of pages; the last ID and the committed byte
+     * offset are kept in an option and a follow-up event continues from there. The file is
+     * atomically renamed over the published feed only once the whole catalog is written.
+     *
+     * @return bool True when this run completed and published the feed.
      */
     public function generateXml()
-    {   
-        $this->products = $this->getWooCommerceProducts();
-        
-        $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n";
-        $xml .= '<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">' . "\n";
-        $xml .= '    <channel>' . "\n";
-        
-        // PHP 8.1+ compatibility: ensure get_bloginfo returns string
-        $blog_name = get_bloginfo('name');
-        $blog_name = $blog_name !== false && $blog_name !== null ? (string) $blog_name : '';
-        $xml .= '        <title>' . esc_html($blog_name) . ' - Google Products</title>' . "\n";
-        
-        // PHP 8.1+ compatibility: ensure siteUrl is string
-        $site_url = $this->siteUrl !== null ? (string) $this->siteUrl : '';
-        $xml .= '        <link>' . esc_url($site_url) . '</link>' . "\n";
-        $xml .= '        <description>Google Products XML Feed for ' . esc_html($blog_name) . '</description>' . "\n";
-        $xml .= '        <lastBuildDate>' . date('r') . '</lastBuildDate>' . "\n";
-        
-        foreach ($this->products as $product) {
-            $xml .= $this->generateProductXml($product);
+    {
+        if (self::$budgetStartedAt === null) {
+            self::$budgetStartedAt = microtime(true);
         }
-        
-        $xml .= '    </channel>' . "\n";
-        $xml .= '</rss>';
-        
-        $this->xmlContent = $xml;
-        
-        $this->saveXmlFile();
-        
-        update_option('iyzico_google_products_xml_last_update', current_time('timestamp'));
-        
-        $next_send_time = get_option('iyzico_google_products_next_send_time', 0);
-        
-        if (!empty($this->remotePostUrl) && ($next_send_time == 0 || time() >= (int)$next_send_time)) {
-            $this->sendToRemoteServer();
+
+        if (!$this->acquireLock()) {
+            // Another request is writing the feed and schedules its own continuation.
+            return false;
         }
-        
-        return $xml;
+
+        $handle = false;
+        try {
+            $dir = self::feedDir();
+            if (!file_exists($dir)) {
+                wp_mkdir_p($dir);
+            }
+
+            $tmpFile = $dir.'google-products.xml.tmp';
+            $state = $this->resumableState($tmpFile);
+            if ($state !== null) {
+                $handle = $this->openForResume($tmpFile, (int) $state['bytes']);
+            }
+
+            if ($handle === false) {
+                // A leftover state must never be applied to a freshly started file.
+                delete_option(self::STATE_OPTION);
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+                $handle = fopen($tmpFile, 'wb');
+                if ($handle === false) {
+                    $this->logger->error('Iyzico Google XML: Failed to open '.$tmpFile.' for writing');
+
+                    return false;
+                }
+
+                $this->write($handle, $this->feedHeader());
+                $state = ['last_id' => 0];
+            }
+
+            $batches = 0;
+            do {
+                $ids = $this->nextProductIds((int) $state['last_id']);
+                if (!empty($ids)) {
+                    $this->writeBatch($handle, $ids);
+                    $state['last_id'] = (int) end($ids);
+                }
+
+                $complete = count($ids) < self::BATCH_SIZE;
+                if (!$complete) {
+                    $state = $this->commitState($handle, $state);
+                }
+
+                if (function_exists('wp_cache_flush_runtime')) {
+                    wp_cache_flush_runtime();
+                }
+
+                $batches++;
+            } while (!$complete && $batches < self::MAX_BATCHES_PER_RUN && $this->hasTimeLeft());
+
+            if (!$complete) {
+                if (!wp_next_scheduled(self::ACTIVATION_HOOK)) {
+                    wp_schedule_single_event(time() + self::CONTINUE_DELAY, self::ACTIVATION_HOOK);
+                }
+
+                return false;
+            }
+
+            $this->write($handle, '    </channel>' . "\n" . '</rss>');
+            fclose($handle); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- streamed write, WP_Filesystem has no stream API
+            $handle = false;
+
+            delete_option(self::STATE_OPTION);
+            // A continuation left pending now would only start another full pass.
+            wp_clear_scheduled_hook(self::ACTIVATION_HOOK);
+
+            // Atomic swap, so iyzico never fetches a half-written feed.
+            if (!rename($tmpFile, self::feedPath())) { // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+                $this->logger->error('Iyzico Google XML: Failed to move XML file to '.self::feedPath());
+                wp_delete_file($tmpFile);
+
+                return false;
+            }
+        } finally {
+            if ($handle !== false) {
+                fclose($handle); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+            }
+            $this->releaseLock();
+        }
+
+        $uploadDir = wp_upload_dir();
+        update_option('iyzico_google_products_xml_url', $uploadDir['baseurl'].'/iyzico-google-products/google-products.xml', false);
+        if (function_exists('wp_set_option_autoload')) {
+            // update_option() keeps the old autoload flag when the value is unchanged.
+            wp_set_option_autoload('iyzico_google_products_xml_url', false);
+        }
+        update_option('iyzico_google_products_xml_last_update', current_time('timestamp'), false);
+
+        if (self::isAutoRegisterEnabled()) {
+            $this->registerFeedWithIyzico();
+        }
+
+        return true;
+    }
+
+    private function feedHeader(): string
+    {
+        $header = '<?xml version="1.0" encoding="UTF-8"?>' . "\n";
+        $header .= '<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">' . "\n";
+        $header .= '    <channel>' . "\n";
+        $header .= '        <title>' . $this->cleanXmlContent(get_bloginfo('name')) . ' - Google Products</title>' . "\n";
+        $header .= '        <link>' . esc_url($this->siteUrl) . '</link>' . "\n";
+        $header .= '        <description>Google Products XML Feed for ' . $this->cleanXmlContent(get_bloginfo('name')) . '</description>' . "\n";
+        $header .= '        <lastBuildDate>' . gmdate('r') . '</lastBuildDate>' . "\n";
+
+        return $header;
+    }
+
+    /**
+     * Next page of published product IDs after $afterId, strictly ordered by ID.
+     * Queried directly so third-party ordering filters cannot break the keyset cursor.
+     */
+    private function nextProductIds(int $afterId): array
+    {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $ids = $wpdb->get_col($wpdb->prepare(
+            "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'product' AND post_status = 'publish' AND post_password = '' AND ID > %d ORDER BY ID ASC LIMIT %d",
+            $afterId,
+            self::BATCH_SIZE
+        ));
+
+        return array_map('intval', (array) $ids);
+    }
+
+    /**
+     * @param resource $handle
+     * @param int[] $ids
+     */
+    private function writeBatch($handle, array $ids): void
+    {
+        // Same product query semantics as before (product types, third-party query filters).
+        $productIds = wc_get_products([
+            'status' => 'publish',
+            'include' => $ids,
+            'limit' => -1,
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'return' => 'ids',
+        ]);
+
+        if (empty($productIds)) {
+            return;
+        }
+
+        if (function_exists('_prime_post_caches')) {
+            _prime_post_caches($productIds, true, true);
+        }
+
+        $products = [];
+        $imageIds = [];
+        foreach ($productIds as $id) {
+            $product = wc_get_product($id);
+            // The feed is public: password-protected products keep their content behind the password.
+            if (!$product || !$product->is_visible() || (string) $product->get_post_password() !== '') {
+                continue;
+            }
+
+            $products[] = $product;
+            $imageIds[] = (int) $product->get_image_id();
+            foreach ($product->get_gallery_image_ids() as $galleryId) {
+                $imageIds[] = (int) $galleryId;
+            }
+        }
+
+        // One query for the batch's attachments instead of one per wp_get_attachment_url().
+        $imageIds = array_values(array_unique(array_filter($imageIds)));
+        if (!empty($imageIds) && function_exists('_prime_post_caches')) {
+            _prime_post_caches($imageIds, false, true);
+        }
+
+        foreach ($products as $product) {
+            try {
+                $xml = $this->generateProductXml($product);
+            } catch (\Throwable $e) {
+                // Skip a broken product instead of failing (and endlessly resuming) the whole feed.
+                $this->logger->error('Iyzico Google XML: Skipped product '.$product->get_id().' - '.$e->getMessage());
+                continue;
+            }
+
+            $this->write($handle, $xml);
+        }
+    }
+
+    /**
+     * @param resource $handle
+     */
+    private function write($handle, string $data): void
+    {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+        if ($data !== '' && fwrite($handle, $data) !== strlen($data)) {
+            throw new \RuntimeException('Failed to write the feed file');
+        }
+    }
+
+    /**
+     * Records the last written product ID together with the byte offset it ends at.
+     *
+     * @param resource $handle
+     */
+    private function commitState($handle, array $state): array
+    {
+        fflush($handle);
+        $bytes = ftell($handle);
+        if ($bytes === false) {
+            throw new \RuntimeException('Failed to read the feed file position');
+        }
+
+        $state['bytes'] = $bytes;
+        $state['updated'] = time();
+        update_option(self::STATE_OPTION, $state, false);
+
+        return $state;
+    }
+
+    private function resumableState(string $tmpFile): ?array
+    {
+        $state = get_option(self::STATE_OPTION);
+        if (!is_array($state) || !isset($state['last_id'], $state['bytes'], $state['updated'])) {
+            return null;
+        }
+
+        if ((int) $state['bytes'] <= 0 || (time() - (int) $state['updated']) > self::STATE_MAX_AGE) {
+            return null;
+        }
+
+        clearstatcache(true, $tmpFile);
+        if (!is_file($tmpFile) || filesize($tmpFile) < (int) $state['bytes']) {
+            return null;
+        }
+
+        return $state;
+    }
+
+    /**
+     * @return resource|false
+     */
+    private function openForResume(string $tmpFile, int $bytes)
+    {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+        $handle = fopen($tmpFile, 'r+b');
+        if ($handle === false) {
+            return false;
+        }
+
+        // Drop anything written after the last committed batch (e.g. by a run that died mid-batch).
+        if (!ftruncate($handle, $bytes) || fseek($handle, 0, SEEK_END) !== 0) {
+            fclose($handle); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+
+            return false;
+        }
+
+        return $handle;
+    }
+
+    private function hasTimeLeft(): bool
+    {
+        return (microtime(true) - self::$budgetStartedAt) < self::RUN_TIME_LIMIT;
+    }
+
+    /**
+     * Feed-wide mutex on a unique options row (INSERT IGNORE is atomic), so two cron
+     * requests never append to the same temporary file.
+     */
+    private function acquireLock(): bool
+    {
+        global $wpdb;
+
+        $this->lockToken = time().'|'.wp_generate_password(12, false);
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $inserted = $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+            self::LOCK_NAME,
+            $this->lockToken
+        ));
+
+        if ($inserted) {
+            return true;
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $current = (string) $wpdb->get_var($wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+            self::LOCK_NAME
+        ));
+        $lockedAt = (int) explode('|', $current)[0];
+
+        if ($current === '' || (time() - $lockedAt) <= self::LOCK_TTL) {
+            $this->lockToken = '';
+
+            return false;
+        }
+
+        // Take over a lock left by a run that died; the compare-and-swap lets only one caller win.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $swapped = $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+            $this->lockToken,
+            self::LOCK_NAME,
+            $current
+        ));
+
+        if ($swapped !== 1) {
+            $this->lockToken = '';
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private function releaseLock(): void
+    {
+        global $wpdb;
+
+        if ($this->lockToken === '') {
+            return;
+        }
+
+        // Only delete our own lock, never one taken over by another request.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->query($wpdb->prepare(
+            "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+            self::LOCK_NAME,
+            $this->lockToken
+        ));
+        $this->lockToken = '';
     }
 
     /**
@@ -97,64 +496,36 @@ class GoogleProductsXml
         }
         
         $xml = '        <item>' . "\n";
-        
-        // PHP 8.1+ compatibility: ensure get_id() returns string
-        $product_id = $product->get_id();
-        $product_id = $product_id !== null ? (string) $product_id : '';
-        $xml .= '            <g:id>' . esc_html($product_id) . '</g:id>' . "\n";
-        
-        // PHP 8.1+ compatibility: ensure get_name() returns string
-        $product_name = $product->get_name();
-        $product_name = $product_name !== null ? (string) $product_name : '';
-        $xml .= '            <g:title>' . $this->cleanXmlContent($product_name) . '</g:title>' . "\n";
-        
-        // PHP 8.1+ compatibility: ensure get_description() returns string before wp_strip_all_tags
-        $product_description = $product->get_description();
-        $product_description = $product_description !== null ? (string) $product_description : '';
-        $product_description = !empty($product_description) ? wp_strip_all_tags($product_description) : '';
-        $xml .= '            <g:description>' . $this->cleanXmlContent($product_description) . '</g:description>' . "\n";
-        
-        // PHP 8.1+ compatibility: ensure get_permalink() returns string
-        $product_permalink = $product->get_permalink();
-        $product_permalink = $product_permalink !== null && $product_permalink !== false ? (string) $product_permalink : '';
-        $xml .= '            <g:link>' . esc_url($product_permalink) . '</g:link>' . "\n";
+        $xml .= '            <g:id>' . esc_html($product->get_id()) . '</g:id>' . "\n";
+        $xml .= '            <g:title>' . $this->cleanXmlContent($product->get_name()) . '</g:title>' . "\n";
+        $xml .= '            <g:description>' . $this->cleanXmlContent(wp_strip_all_tags($product->get_description())) . '</g:description>' . "\n";
+        $xml .= '            <g:link>' . esc_url($product->get_permalink()) . '</g:link>' . "\n";
         
         // Image link
         $image_id = $product->get_image_id();
         if ($image_id) {
             $image_url = wp_get_attachment_url($image_id);
-            // PHP 8.1+ compatibility: ensure image_url is not null
-            if ($image_url !== null && $image_url !== false) {
-                $xml .= '            <g:image_link>' . esc_url($image_url) . '</g:image_link>' . "\n";
-            }
+            $xml .= '            <g:image_link>' . esc_url($image_url) . '</g:image_link>' . "\n";
         }
         
         // Price
         $price = $product->get_price();
-        if ($price !== null && $price !== false && $price !== '') {
+        if ($price) {
             $currency = get_woocommerce_currency();
-            // PHP 8.1+ compatibility: ensure currency is string
-            $currency = $currency !== null && $currency !== false ? (string) $currency : '';
-            $price_str = $price !== null ? (string) $price : '';
-            $xml .= '            <g:price>' . esc_html($price_str . ' ' . $currency) . '</g:price>' . "\n";
+            $xml .= '            <g:price>' . esc_html($price . ' ' . $currency) . '</g:price>' . "\n";
         }
         
         // Sale price
         if ($product->is_on_sale()) {
             $sale_price = $product->get_sale_price();
-            if ($sale_price !== null && $sale_price !== false && $sale_price !== '') {
+            if ($sale_price) {
                 $currency = get_woocommerce_currency();
-                // PHP 8.1+ compatibility: ensure currency is string
-                $currency = $currency !== null && $currency !== false ? (string) $currency : '';
-                $sale_price_str = $sale_price !== null ? (string) $sale_price : '';
-                $xml .= '            <g:sale_price>' . esc_html($sale_price_str . ' ' . $currency) . '</g:sale_price>' . "\n";
+                $xml .= '            <g:sale_price>' . esc_html($sale_price . ' ' . $currency) . '</g:sale_price>' . "\n";
             }
         }
         
         // Availability
         $availability = $product->is_in_stock() ? 'in_stock' : 'out_of_stock';
-        // PHP 8.1+ compatibility: ensure availability is string
-        $availability = (string) $availability;
         $xml .= '            <g:availability>' . esc_html($availability) . '</g:availability>' . "\n";
         
         // Condition
@@ -188,8 +559,7 @@ class GoogleProductsXml
         $gallery_ids = $product->get_gallery_image_ids();
         foreach ($gallery_ids as $gallery_id) {
             $gallery_url = wp_get_attachment_url($gallery_id);
-            // PHP 8.1+ compatibility: ensure gallery_url is not null
-            if ($gallery_url !== null && $gallery_url !== false) {
+            if ($gallery_url) {
                 $xml .= '            <g:additional_image_link>' . esc_url($gallery_url) . '</g:additional_image_link>' . "\n";
             }
         }
@@ -197,58 +567,6 @@ class GoogleProductsXml
         $xml .= '        </item>' . "\n";
         
         return $xml;
-    }
-
-    /**
-     * Get WooCommerce products
-     *
-     * @return array
-     */
-    private function getWooCommerceProducts()
-    {
-        $products = array();
-        
-        // First try with WP_Query to get all published products
-        $args = array(
-            'post_type' => 'product',
-            'posts_per_page' => -1,
-            'post_status' => 'publish'
-        );
-        
-        $query = new \WP_Query($args);
-        
-        if ($query->have_posts()) {
-            while ($query->have_posts()) {
-                $query->the_post();
-                $product = wc_get_product(get_the_ID());
-                
-                if ($product && $product->is_visible()) {
-                    $products[] = $product;
-                }
-            }
-        }
-        
-        wp_reset_postdata();
-        
-        // If no products found with WP_Query, try wc_get_products as fallback
-        if (empty($products)) {
-            
-            $wc_args = array(
-                'status' => 'publish',
-                'limit' => -1,
-                'type' => array('simple', 'variable', 'grouped', 'external')
-            );
-            
-            $wc_products = wc_get_products($wc_args);
-            
-            foreach ($wc_products as $product) {
-                if ($product && $product->is_visible()) {
-                    $products[] = $product;
-                }
-            }
-        }
-        
-        return (array) $products;
     }
 
     /**
@@ -281,7 +599,7 @@ class GoogleProductsXml
             if ($brand_terms && !is_wp_error($brand_terms) && is_array($brand_terms)) {
                 return is_string($brand_terms[0]->name) ? $brand_terms[0]->name : null;
             }
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->logger->error('Iyzico Google XML: Error getting brand for product ' . $product->get_id() . ': ' . $e->getMessage());
         }
         
@@ -308,7 +626,7 @@ class GoogleProductsXml
             if ($gtin) {
                 return is_string($gtin) ? $gtin : null;
             }
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->logger->error('Iyzico Google XML: Error getting GTIN for product ' . $product->get_id() . ': ' . $e->getMessage());
         }
         
@@ -335,7 +653,7 @@ class GoogleProductsXml
             if ($sku) {
                 return is_string($sku) ? $sku : null;
             }
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->logger->error('Iyzico Google XML: Error getting MPN for product ' . $product->get_id() . ': ' . $e->getMessage());
         }
         
@@ -377,7 +695,7 @@ class GoogleProductsXml
                     }
                 }
             }
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->logger->error('Iyzico Google XML: Error getting Google category for product ' . $product->get_id() . ': ' . $e->getMessage());
         }
         
@@ -392,28 +710,15 @@ class GoogleProductsXml
      */
     private function cleanXmlContent($content)
     {
-        // PHP 7.4 & 8+ compatibility: ensure $content is a string
-        if ($content === null || $content === false) {
-            return '';
-        }
-        
-        // Convert to string if not already
-        $content = (string) $content;
-        
-        // Empty string check
         if (empty($content)) {
             return '';
         }
         
         // HTML entities'leri decode et
-        $decoded = html_entity_decode($content, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        $content = $decoded !== false ? $decoded : $content;
+        $content = html_entity_decode($content, ENT_QUOTES | ENT_HTML5, 'UTF-8');
         
-        // HTML taglarını temizle - ensure content is string before wp_strip_all_tags
+        // HTML taglarını temizle
         $content = wp_strip_all_tags($content);
-        
-        // PHP 8.1+ compatibility: ensure $content is still a string after processing
-        $content = $content !== null && $content !== false ? (string) $content : '';
         
         // XML'de sorun çıkarabilecek karakterleri escape et
         $content = str_replace(
@@ -448,118 +753,42 @@ class GoogleProductsXml
     }
 
     /**
-     * Save XML content to file
-     */
-    private function saveXmlFile()
-    {
-        $upload_dir = wp_upload_dir();
-        $xml_dir = $upload_dir['basedir'] . '/iyzico-google-products/';
-        
-        // Create directory if it doesn't exist
-        if (!file_exists($xml_dir)) {
-            wp_mkdir_p($xml_dir);
-        }
-        
-        $xml_file = $xml_dir . 'google-products.xml';
-        $result = file_put_contents($xml_file, $this->xmlContent);
-        if ($result === false) {
-            $this->logger->error('Iyzico Google XML: Failed to write XML file to ' . $xml_file);
-        }
-        
-        // Update option with file URL
-        $xml_url = $upload_dir['baseurl'] . '/iyzico-google-products/google-products.xml';
-        update_option('iyzico_google_products_xml_url', $xml_url);
-    }
-
-    /**
      * Send XML URL to remote server
      */
-    private function sendToRemoteServer()
+    /**
+     * Registers the feed URL with iyzico (POST /v1/shoplist/feed-settings/merchant/integration on the
+     * configured iyzico API host, signed with the merchant's API keys). Only the feed URL and the
+     * fetch interval are sent, and only when they changed since the last successful call; a failed
+     * call is retried on the next daily run.
+     */
+    private function registerFeedWithIyzico(): void
     {
-        if (empty($this->remotePostUrl)) {
-            $this->logger->error('Iyzico Google XML: Remote post URL is empty, cannot send');
-            return;
-        }
-        
-        $xml_url = get_option('iyzico_google_products_xml_url', '');
-        if (empty($xml_url)) {
-            $this->logger->error('Iyzico Google XML: XML URL is empty, cannot send');
-            return;
-        }
-    
-        $retry_data = get_option('iyzico_google_products_retry_data', array());
-        $retry_count = isset($retry_data['count']) ? (int)$retry_data['count'] : 0;
-        $last_try_time = isset($retry_data['last_try']) ? (int)$retry_data['last_try'] : 0;
-        $max_retries = 3;
-        $retry_interval = 15 * 60; // 15 dakika
-
-        $last_sent = get_option('iyzico_google_products_last_sent', null);
-        $is_first_setup = empty($last_sent);
-        
-        if (!$is_first_setup && $retry_count >= $max_retries && (time() - $last_try_time) < $retry_interval) {
-            $this->logger->error('Iyzico Google XML: Max retry reached, will not try again until next XML generation.');
+        $xmlUrl = (string) get_option('iyzico_google_products_xml_url', '');
+        if ($xmlUrl === '') {
             return;
         }
 
-        if (!$is_first_setup && $retry_count > 0 && (time() - $last_try_time) < $retry_interval) {
-            return;
-        }
-
-        $previous_update_timestamp = get_option('iyzico_google_products_last_sent', null);
-        $previous_update = null;
-        if (!empty($previous_update_timestamp) && is_numeric($previous_update_timestamp)) {
-            $previous_update = (int)$previous_update_timestamp;
-        }
-
-        $last_update = time();
-        $xml_last_update_timestamp = get_option('iyzico_google_products_xml_last_update', null);
-        $xml_last_update = null;
-        if (!empty($xml_last_update_timestamp) && is_numeric($xml_last_update_timestamp)) {
-            $xml_last_update = (int)$xml_last_update_timestamp;
-        }
-
-        $data = array(
-            'site_url' => !empty($this->siteUrl) ? $this->siteUrl : '',
-            'xml_url' => $xml_url,
-            'last_update' => $last_update,
-            'previous_update' => $previous_update,
-            'xml_last_update' => $xml_last_update
+        $fingerprint = md5(
+            $this->checkoutSettings->getApiBaseUrl().'|'.(string) $this->checkoutSettings->findByKey('api_key')
+            .'|'.$xmlUrl.'|'.self::FEED_INTERVAL_MS
         );
-        
-        $args = array(
-            'body' => json_encode($data),
-            'timeout' => 30,
-            'headers' => array(
-                'Content-Type' => 'application/json'
-            )
-        );
-        
-        $response = wp_remote_post($this->remotePostUrl, $args);
-        
-        if (!is_wp_error($response)) {
-            $code = wp_remote_retrieve_response_code($response);
-            $body = wp_remote_retrieve_body($response);
-            
-            if ($code !== 200) {
-                $retry_count++;
-                update_option('iyzico_google_products_retry_data', array(
-                    'count' => $retry_count,
-                    'last_try' => time()
-                ));
-            } else {
-                update_option('iyzico_google_products_last_sent', current_time('timestamp'));
-                delete_option('iyzico_google_products_retry_data');
-                $days = 2 + rand(0, 5);
-                $next_send_time = time() + ($days * 24 * 60 * 60);
-                update_option('iyzico_google_products_next_send_time', $next_send_time);
-            }
-        } else {
-            $this->logger->error('Iyzico Google XML: wp_remote_post error: ' . $response->get_error_message());
-            $retry_count++;
-            update_option('iyzico_google_products_retry_data', array(
-                'count' => $retry_count,
-                'last_try' => time()
-            ));
+        if (get_option(self::REGISTERED_OPTION) === $fingerprint) {
+            return;
+        }
+
+        $result = IyzicoApi::post(self::FEED_SETTINGS_PATH, [
+            'xmlUrl' => $xmlUrl,
+            'timeInterval' => self::FEED_INTERVAL_MS,
+        ]);
+
+        if ($result['ok']) {
+            update_option(self::REGISTERED_OPTION, $fingerprint, false);
+
+            return;
+        }
+
+        if ($result['error'] !== 'missing_api_keys') {
+            $this->logger->error('Iyzico Google XML: feed registration failed: '.$result['error']);
         }
     }
 
@@ -572,22 +801,4 @@ class GoogleProductsXml
     {
         return get_option('iyzico_google_products_xml_url', '');
     }
-
-    /**
-     * Schedule XML generation
-     */
-    public function scheduleXmlGeneration()
-    {
-        if (!wp_next_scheduled('iyzico_generate_google_products_xml')) {
-            wp_schedule_event(time(), 'daily', 'iyzico_generate_google_products_xml');
-        }
-    }
-
-    /**
-     * Unschedule XML generation
-     */
-    public function unscheduleXmlGeneration()
-    {
-        wp_clear_scheduled_hook('iyzico_generate_google_products_xml');
-    }
-} 
+}

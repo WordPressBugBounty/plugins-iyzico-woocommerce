@@ -2,6 +2,8 @@
 
 namespace Iyzico\IyzipayWoocommerce\Checkout;
 
+defined('ABSPATH') || exit;
+
 use Iyzipay\Model\CheckoutFormInitialize;
 
 class CheckoutView
@@ -10,11 +12,13 @@ class CheckoutView
     private const INFO_BOX_ID = 'infoBox';
     private const CHECKOUT_FORM_ID = 'iyzipay-checkout-form';
 
+    public const IFRAME_LOADED_ACTION = 'iyzico_iframe_loaded';
+
     private CheckoutSettings $checkoutSettings;
-    /**
-     * @var int
-     */
-    private $orderId = 0;
+
+    private int $orderId = 0;
+
+    private string $orderKey = '';
 
     public function __construct()
     {
@@ -22,12 +26,13 @@ class CheckoutView
     }
 
     /**
-     * @param int $orderId
-     * @return void
+     * The order the form is for: its ID and key go with the "form loaded" notice, so only the
+     * customer holding this order's key can add that note.
      */
-    public function setOrderId($orderId): void
+    public function setOrder(int $orderId, string $orderKey): void
     {
-        $this->orderId = (int) $orderId;
+        $this->orderId = $orderId;
+        $this->orderKey = $orderKey;
     }
 
     public function renderCheckoutForm(CheckoutFormInitialize $checkoutFormInitialize): void
@@ -54,7 +59,12 @@ class CheckoutView
 
             $this->renderUiControlScript();
         } else {
-            echo esc_html($checkoutFormInitialize->getErrorMessage());
+            // A transport failure has no error message; never leave the receipt page blank.
+            $errorMessage = $checkoutFormInitialize->getErrorMessage();
+            echo esc_html($errorMessage ?: __(
+                'An unknown error occurred during the payment process. Please try again.',
+                'iyzico-woocommerce'
+            ));
         }
     }
 
@@ -76,34 +86,25 @@ class CheckoutView
      */
     private function renderUiControlScript(): void
     {
-        $ajaxUrl = admin_url('admin-ajax.php');
-        $nonce   = wp_create_nonce('iyzico_iframe_loaded');
         ?>
         <script type="text/javascript">
-            var iyzicoOrderId = <?php echo (int) $this->orderId; ?>;
-            var iyzicoIframeAjaxUrl = "<?php echo esc_url($ajaxUrl); ?>";
-            var iyzicoIframeNonce = "<?php echo esc_js($nonce); ?>";
-
             var iyzicoNotifyIframeLoaded = function () {
-                if (!iyzicoOrderId || !iyzicoIframeAjaxUrl) {
-                    return;
-                }
-                if (window.iyzicoIframeLoadedNotified) {
+                var orderId = <?php echo (int) $this->orderId; ?>;
+                var orderKey = '<?php echo esc_js($this->orderKey); ?>';
+                if (!orderId || !orderKey || window.iyzicoIframeLoadedNotified) {
                     return;
                 }
                 window.iyzicoIframeLoadedNotified = true;
-
                 try {
                     var xhr = new XMLHttpRequest();
-                    xhr.open('POST', iyzicoIframeAjaxUrl, true);
+                    xhr.open('POST', '<?php echo esc_url(admin_url('admin-ajax.php')); ?>', true);
                     xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-                    xhr.send(
-                        'action=iyzico_iframe_loaded'
-                        + '&order_id=' + encodeURIComponent(iyzicoOrderId)
-                        + '&nonce=' + encodeURIComponent(iyzicoIframeNonce)
-                    );
+                    xhr.send('action=<?php echo esc_js(self::IFRAME_LOADED_ACTION); ?>'
+                        + '&order_id=' + encodeURIComponent(orderId)
+                        + '&order_key=' + encodeURIComponent(orderKey)
+                        + '&nonce=' + encodeURIComponent('<?php echo esc_js(wp_create_nonce(self::IFRAME_LOADED_ACTION)); ?>'));
                 } catch (e) {
-                    // sessizce yut
+                    // The note is informational only.
                 }
             };
 
